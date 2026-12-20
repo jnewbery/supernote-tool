@@ -24,7 +24,7 @@ from functools import partial
 from colour import Color
 
 import supernotelib as sn
-from supernotelib.converter import ImageConverter, SvgConverter, PdfConverter, TextConverter
+from supernotelib.converter import ImageConverter, SvgConverter, PdfConverter, MarkPdfConverter, TextConverter
 from supernotelib.converter import VisibilityOverlay
 
 CONVERT_TYPES = ['png', 'svg', 'pdf', 'txt']
@@ -86,7 +86,33 @@ def convert_to_svg(args, notebook, palette):
         svg = converter.convert(args.number, visibility_overlay=vo)
         save(svg, args.output)
 
+def find_pdf_for_mark(args):
+    """Returns the path of the PDF that the input mark file annotates, or None if not found."""
+    # the device names a mark file after its PDF, e.g. `document.pdf.mark`
+    basename, extension = os.path.splitext(args.input)
+    if extension.lower() == '.mark' and os.path.isfile(basename):
+        return basename
+    return None
+
+def convert_mark_to_pdf(args, notebook, palette, pdf_file):
+    if args.exclude_background:
+        print('--exclude-background is not supported when drawing a mark file onto its PDF', file=sys.stderr)
+        sys.exit(1)
+    vectorize = args.pdf_type == 'vector'
+    converter = MarkPdfConverter(notebook, pdf_file, palette=palette)
+    page_number = -1 if args.all else args.number # minus value means converting all pages
+    data = converter.convert(page_number, vectorize, max_workers=args.workers)
+    with open(args.output, 'wb') as f:
+        f.write(data)
+
 def convert_to_pdf(args, notebook, palette):
+    if notebook.is_mark():
+        pdf_file = find_pdf_for_mark(args)
+        if pdf_file is not None:
+            convert_mark_to_pdf(args, notebook, palette, pdf_file)
+            return
+        print('warning: PDF not found next to the mark file, '
+              'converting handwriting only', file=sys.stderr)
     vectorize = args.pdf_type == 'vector'
     use_link = not args.no_link
     use_keyword = args.add_keyword
@@ -199,9 +225,9 @@ def main():
 
     # 'convert' subcommand
     parser_convert = subparsers.add_parser('convert', help='image conversion')
-    parser_convert.add_argument('input', type=str, help='input note file')
+    parser_convert.add_argument('input', type=str, help='input note or mark file')
     parser_convert.add_argument('output', type=str, help='output image file')
-    parser_convert.add_argument('-n', '--number', type=int, default=0, help='page number to be converted')
+    parser_convert.add_argument('-n', '--number', type=int, default=0, help='page number to be converted (for a mark file converted to PDF, the page number of the PDF)')
     parser_convert.add_argument('-a', '--all', action='store_true', default=False, help='convert all pages')
     parser_convert.add_argument('-j', '--workers', type=int, default=min(os.cpu_count() or 1, 8), help='number of worker processes')
     parser_convert.add_argument('-c', '--color', type=str, help='colorize note with comma separated color codes in order of black, darkgray, gray and white.')

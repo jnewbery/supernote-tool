@@ -26,9 +26,11 @@ from functools import partial
 from io import BytesIO
 
 from PIL import Image
+from pypdf import PdfReader, PdfWriter, Transformation
 
 from svglib.svglib import svg2rlg
 from reportlab.lib.pagesizes import A4, portrait, landscape
+from reportlab.lib.utils import ImageReader
 from reportlab.graphics import renderPDF
 from reportlab.pdfgen import canvas
 
@@ -507,6 +509,194 @@ class PdfConverter:
         def draw(self, cvs):
             (w, h) = self.pagesize
             cvs.drawInlineImage(self.img, 0, 0, width=w, height=h)
+
+
+def fit_pdf_page_to_screen(page_size, screen_size):
+    """Returns how the device lays out a PDF page on its screen.
+
+    The device shows the visible area of a PDF page (its CropBox, after applying
+    any /Rotate) as large as possible on the screen without changing its aspect
+    ratio, centered along the axis that doesn't fill the screen. Handwriting in a
+    mark file is stored in screen pixels relative to that layout.
+
+    Parameters
+    ----------
+    page_size : tuple(float, float)
+        displayed (i.e. after rotation) width and height of the PDF page in points
+    screen_size : tuple(int, int)
+        width and height of the mark page in pixels
+
+    Returns
+    -------
+    scale : float
+        screen pixels per PDF point
+    offset : tuple(float, float)
+        screen position (x, y) in pixels of the top-left corner of the PDF page
+    """
+    (page_width, page_height) = page_size
+    (screen_width, screen_height) = screen_size
+    scale = min(screen_width / page_width, screen_height / page_height)
+    offset_x = (screen_width - page_width * scale) / 2
+    offset_y = (screen_height - page_height * scale) / 2
+    return scale, (offset_x, offset_y)
+
+
+class MarkPdfConverter:
+    """Overlays the handwriting of a mark file onto the PDF it annotates."""
+    def __init__(self, notebook, pdf_file, palette=None):
+        """
+        Parameters
+        ----------
+        notebook : Notebook
+            notebook object loaded from a mark file
+        pdf_file : str or file-like object
+            the PDF file that the mark file annotates
+        palette : ColorPalette
+            color palette of the handwriting
+        """
+        if not notebook.is_mark():
+            raise ValueError('notebook must be loaded from a mark file')
+        self.note = notebook
+        self.pdf_file = pdf_file
+        self.palette = palette
+
+    def convert(self, page_number=-1, vectorize=False, max_workers=None):
+        """Returns PDF data of the original PDF with handwriting drawn on it.
+
+        Parameters
+        ----------
+        page_number : int
+            0-based PDF page number to convert, or a minus value to convert all pages
+        vectorize : bool
+            convert handwriting to vector
+        max_workers : int
+            max workers for parallel conversion
+
+        Returns
+        -------
+        data : bytes
+            bytes of PDF data
+        """
+        reader = PdfReader(self.pdf_file)
+        total_pdf_pages = len(reader.pages)
+        if page_number >= total_pdf_pages:
+            raise IndexError(f'page number out of range: {page_number}')
+
+        # which mark page (if any) annotates each PDF page
+        mark_pages = {}
+        for i in range(self.note.get_total_pages()):
+            pdf_page_number = self.note.get_page(i).get_pdf_page_number()
+            if pdf_page_number is None:
+                raise exceptions.UnsupportedFileFormat('cannot find PDF page numbers in mark file')
+            if pdf_page_number >= total_pdf_pages:
+                raise ValueError(f'mark file annotates page {pdf_page_number + 1} '
+                                 f'but PDF has only {total_pdf_pages} pages')
+            if page_number < 0 or pdf_page_number == page_number:
+                mark_pages[pdf_page_number] = i
+
+        if vectorize:
+            converter = SvgConverter(self.note, self.palette)
+        else:
+            converter = ImageConverter(self.note, self.palette)
+        vo = build_visibility_overlay(background=VisibilityOverlay.INVISIBLE)
+        convert_func = partial(converter.convert, visibility_overlay=vo)
+        mark_page_numbers = list(mark_pages.values())
+        if len(mark_page_numbers) > 1:
+            with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                inks = list(executor.map(convert_func, mark_page_numbers))
+        else:
+            inks = list(map(convert_func, mark_page_numbers))
+        inks = dict(zip(mark_page_numbers, inks))
+
+        writer = PdfWriter(clone_from=reader)
+        for pdf_page_number, mark_page_number in mark_pages.items():
+            pdf_page = writer.pages[pdf_page_number]
+            ink = inks[mark_page_number]
+            overlay = self._create_overlay(pdf_page, ink, vectorize)
+            if overlay is not None:
+                self._merge_overlay(pdf_page, overlay)
+        if page_number >= 0:
+            for i in reversed(range(total_pdf_pages)):
+                if i != page_number:
+                    writer.remove_page(i)
+        for pdf_page in writer.pages:
+            pdf_page.compress_content_streams()
+        pdf_data = BytesIO()
+        writer.write(pdf_data)
+        return pdf_data.getvalue()
+
+    def _create_overlay(self, pdf_page, ink, vectorize):
+        """Returns a single page PDF with the handwriting of the given PDF page.
+
+        The overlay page has the same size as the CropBox of the PDF page, without
+        rotation, so it can be merged straight onto it. Returns None if the page
+        has no handwriting.
+        """
+        crop_width = float(pdf_page.cropbox.width)
+        crop_height = float(pdf_page.cropbox.height)
+        rotation = pdf_page.rotation % 360
+        if rotation in (90, 270):
+            (page_width, page_height) = (crop_height, crop_width)
+        else:
+            (page_width, page_height) = (crop_width, crop_height)
+
+        if vectorize:
+            drawing = svg2rlg(BytesIO(bytes(ink, 'ascii')))
+            screen_size = (drawing.width, drawing.height)
+        else:
+            screen_size = ink.size
+        (screen_width, screen_height) = screen_size
+        scale, (offset_x, offset_y) = fit_pdf_page_to_screen((page_width, page_height), screen_size)
+
+        if not vectorize:
+            if ink.mode != 'RGBA':
+                ink = ink.convert('RGBA')
+            # only keep the handwriting that's on the PDF page
+            page_box = (max(0, int(offset_x)), max(0, int(offset_y)),
+                        min(screen_width, int(offset_x + page_width * scale + 1)),
+                        min(screen_height, int(offset_y + page_height * scale + 1)))
+            bbox = ink.getchannel('A').crop(page_box).getbbox()
+            if bbox is None:
+                return None
+            bbox = (bbox[0] + page_box[0], bbox[1] + page_box[1], bbox[2] + page_box[0], bbox[3] + page_box[1])
+
+        buf = BytesIO()
+        c = canvas.Canvas(buf, pagesize=(crop_width, crop_height))
+        # from here on, draw in the coordinates of the page as displayed
+        if rotation == 90:
+            c.translate(crop_width, 0)
+        elif rotation == 180:
+            c.translate(crop_width, crop_height)
+        elif rotation == 270:
+            c.translate(0, crop_height)
+        c.rotate(rotation)
+        clip = c.beginPath()
+        clip.rect(0, 0, page_width, page_height)
+        c.clipPath(clip, stroke=0, fill=0)
+        # convert a screen position (in pixels, y downwards) to a page position (in points, y upwards)
+        def to_page(x, y):
+            return ((x - offset_x) / scale, page_height - (y - offset_y) / scale)
+        if vectorize:
+            (x, y) = to_page(0, screen_height)
+            c.translate(x, y)
+            c.scale(1 / scale, 1 / scale)
+            renderPDF.draw(drawing, c, 0, 0)
+        else:
+            (left, top, right, bottom) = bbox
+            (x, y) = to_page(left, bottom)
+            c.drawImage(ImageReader(ink.crop(bbox)), x, y,
+                        width=(right - left) / scale, height=(bottom - top) / scale,
+                        mask='auto')
+        c.showPage()
+        c.save()
+        buf.seek(0)
+
+        return PdfReader(buf).pages[0]
+
+    def _merge_overlay(self, pdf_page, overlay):
+        cropbox = pdf_page.cropbox
+        transformation = Transformation().translate(float(cropbox.left), float(cropbox.bottom))
+        pdf_page.merge_transformed_page(overlay, transformation, over=True)
 
 
 class TextConverter:

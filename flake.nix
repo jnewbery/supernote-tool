@@ -52,6 +52,7 @@
                         numpy
                         pillow
                         potracer
+                        pypdf
                         pypng
                         reportlab
                         svglib

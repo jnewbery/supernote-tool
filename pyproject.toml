@@ -36,6 +36,7 @@ dependencies = [
   "numpy>=1.19.0",
   "Pillow>=7.2.0",
   "potracer>=0.0.1",
+  "pypdf>=3.0.0",
   "pypng>=0.0.20",
   "reportlab>=3.6.1",
   "svglib>=1.1.0",
@@ -52,3 +53,9 @@ supernote-fuse = "supernotelib.cmds.supernote_fuse:main"
 
 [tool.hatch.version]
 path = "supernotelib/__init__.py"
+
+[dependency-groups]
+dev = [
+    "pypdfium2>=5.15.2",
+    "pytest>=9.2.0",
+]

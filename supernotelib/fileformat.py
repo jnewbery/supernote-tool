@@ -15,6 +15,7 @@
 """Classes for Suernote file format."""
 
 import json
+import re
 
 from . import exceptions
 
@@ -165,6 +166,14 @@ class Notebook:
         total = metadata.get_total_pages()
         for i in range(total):
             self.pages.append(Page(metadata.pages[i]))
+        if self.is_mark():
+            # A mark file only stores the pages of the PDF that have been annotated.
+            # Their footer keys tell which PDF page each one belongs to
+            # (e.g. `PAGE3` for the third page), in the same order as the page list.
+            page_keys = [k for k in metadata.footer.keys() if re.fullmatch(r'PAGE\d+', k)]
+            if len(page_keys) == total:
+                for page, key in zip(self.pages, page_keys):
+                    page.set_pdf_page_number(int(key[len('PAGE'):]) - 1)
 
     def get_metadata(self):
         return self.metadata
@@ -177,6 +186,10 @@ class Notebook:
 
     def get_type(self):
         return self.type
+
+    def is_mark(self):
+        """Returns True if this is a mark file (handwriting annotations for a PDF)."""
+        return self.type == 'mark'
 
     def get_signature(self):
         return self.signature
@@ -334,6 +347,7 @@ class Page:
         self.totalpath = None
         self.recogn_file = None
         self.recogn_text = None
+        self.pdf_page_number = None
         self.layers = []
         layer_supported = page_info.get(KEY_LAYERS) is not None
         if layer_supported:
@@ -402,6 +416,16 @@ class Page:
 
     def get_pageid(self):
         return self.metadata.get('PAGEID')
+
+    def set_pdf_page_number(self, pdf_page_number):
+        self.pdf_page_number = pdf_page_number
+
+    def get_pdf_page_number(self):
+        """Returns the 0-based number of the PDF page that this page annotates.
+
+        Only available for pages of a mark file, otherwise None.
+        """
+        return self.pdf_page_number
 
     def get_recogn_status(self):
         return int(self.metadata.get('RECOGNSTATUS'))
