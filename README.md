@@ -57,6 +57,9 @@ To convert black into red:
 $ supernote-tool convert -c "#ff0000,#9d9d9d,#c9c9c9,#fefefe" your.note output.png
 ```
 
+If `-t` (`--type`) isn't given, the file type is taken from the output file extension
+(`.png`, `.svg`, `.pdf` or `.txt`), falling back to PNG.
+
 To convert into SVG file format:
 
 ```
