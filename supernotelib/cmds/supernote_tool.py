@@ -27,6 +27,8 @@ import supernotelib as sn
 from supernotelib.converter import ImageConverter, SvgConverter, PdfConverter, TextConverter
 from supernotelib.converter import VisibilityOverlay
 
+CONVERT_TYPES = ['png', 'svg', 'pdf', 'txt']
+
 def get_total_pages_to_convert(args, notebook, palette):
     total = notebook.get_total_pages()
     if args.all and args.remove_trailing_blank_pages:
@@ -120,7 +122,15 @@ def convert_to_txt(args, notebook, palette):
         data = converter.convert(args.number)
         save(data, args.output)
 
+def get_convert_type(args):
+    """Returns the conversion type given with --type, or else implied by the output file extension."""
+    if args.type is not None:
+        return args.type
+    extension = os.path.splitext(args.output)[1].lower().lstrip('.')
+    return extension if extension in CONVERT_TYPES else 'png'
+
 def subcommand_convert(args):
+    args.type = get_convert_type(args)
     notebook = sn.load_notebook(args.input, policy=args.policy)
     palette = None
     if args.color:
@@ -195,7 +205,7 @@ def main():
     parser_convert.add_argument('-a', '--all', action='store_true', default=False, help='convert all pages')
     parser_convert.add_argument('-j', '--workers', type=int, default=min(os.cpu_count() or 1, 8), help='number of worker processes')
     parser_convert.add_argument('-c', '--color', type=str, help='colorize note with comma separated color codes in order of black, darkgray, gray and white.')
-    parser_convert.add_argument('-t', '--type', choices=['png', 'svg', 'pdf', 'txt'], default='png', help='select conversion file type')
+    parser_convert.add_argument('-t', '--type', choices=CONVERT_TYPES, help='select conversion file type (default: from the output file extension, or png)')
     parser_convert.add_argument('--exclude-background', action='store_true', default=False, help='exclude background (PNG and SVG become transparent; PDF becomes white)')
     parser_convert.add_argument('-r', '--remove-trailing-blank-pages', action='store_true', default=False, help='drop pages with no writing from the end of the document (only applies with --all)')
     parser_convert.add_argument('--pdf-type', choices=['original', 'vector'], default='original', help='select PDF conversion type')
